@@ -119,12 +119,13 @@ namespace HowLongToBeat.Services
             try
             {
                 bool expired = DateTime.UtcNow - sessionStartedUtc > SessionMaxAge;
-                if (webView != null && !webView.IsDisposed && !forceReload && !expired)
+                if (webView != null && !forceReload && !expired)
                 {
                     return true;
                 }
 
-                if (webView == null || webView.IsDisposed)
+                // IWebView exposes no IsDisposed: the view is only disposed in Dispose(), which also nulls the field.
+                if (webView == null)
                 {
                     // No custom UserAgent: the challenge checks that the UA matches the real Chromium build.
                     webView = API.Instance.WebViews.CreateOffscreenView(new WebViewSettings { JavaScriptEnabled = true });
