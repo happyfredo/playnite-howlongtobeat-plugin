@@ -1,0 +1,50 @@
+# Builds the plugin on Windows and publishes an installable .pext as a workflow artifact.
+
+name: Build pext
+
+on:
+  push:
+    branches:
+      - "fix/**"
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout (with playnite-plugincommon submodule)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Set up NuGet
+        uses: NuGet/setup-nuget@v2
+
+      - name: Restore NuGet packages
+        run: nuget restore source\HowLongToBeat.sln -PackagesDirectory source\packages
+
+      - name: Build Release
+        run: msbuild source\HowLongToBeat.sln /p:Configuration=Release /m /v:minimal
+
+      - name: Package .pext
+        shell: pwsh
+        run: |
+          $out = "source\bin\Release"
+          if (-not (Test-Path "$out\extension.yaml")) { throw "extension.yaml missing in $out" }
+          $version = (Select-String -Path "$out\extension.yaml" -Pattern '^Version:\s*(.+)$').Matches[0].Groups[1].Value.Trim()
+          $name = "HowLongToBeat_$version"
+          Compress-Archive -Path "$out\*" -DestinationPath "$name.zip" -Force
+          Move-Item "$name.zip" "$name.pext" -Force
+          "PEXT_NAME=$name" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Get-ChildItem "$name.pext" | Format-List Name, Length
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PEXT_NAME }}
+          path: ${{ env.PEXT_NAME }}.pext
+          if-no-files-found: error

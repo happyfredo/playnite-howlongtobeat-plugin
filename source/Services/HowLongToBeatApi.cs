@@ -458,6 +458,7 @@ namespace HowLongToBeat.Services
         private const int SemaphoreUpperBound = 128;
 
         private readonly HttpClient httpClient;
+        private readonly HltbBrowserTransport browserTransport = new HltbBrowserTransport();
         private readonly AsyncTokenBucketRateLimiter httpRateLimiter;
         private Task PageCacheInitTask;
         // Thread-local Random to provide jitter without creating many Sequential Random instances
@@ -920,6 +921,7 @@ namespace HowLongToBeat.Services
                 SearchSemaphore = null;
 
                 try { httpClient?.Dispose(); } catch { }
+                try { browserTransport?.Dispose(); } catch { }
 
                 // Dispose page cache if it implements IDisposable
                 try
@@ -1122,18 +1124,42 @@ namespace HowLongToBeat.Services
                                 {
                                     string gameUrl = string.Format(UrlGame, id);
                                     await WaitForHttpRateLimitAsync("GET game page", gameUrl, cancellationToken).ConfigureAwait(false);
-                                    using (var httpResp = await httpClient.GetAsync(gameUrl, cancellationToken).ConfigureAwait(false))
+                                    bool challenged = browserTransport.PreferBrowser;
+                                    if (!challenged)
                                     {
-                                        if (!httpResp.IsSuccessStatusCode)
+                                        using (var httpResp = await httpClient.GetAsync(gameUrl, cancellationToken).ConfigureAwait(false))
                                         {
-                                            var code = (int)httpResp.StatusCode;
-                                            Logger.Warn(string.Format("HLTB GetGamePageData id={0} - HTTP {1}", id, code));
-                                            Common.LogDebug(string.Format("HLTB GetGamePageData id={0} - HTTP {1} fetching page", id, code));
-                                            response = string.Empty;
+                                            string body = await httpResp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                                            if (HltbBrowserTransport.IsChallengePage(body))
+                                            {
+                                                browserTransport.MarkChallengeSeen("game page");
+                                                challenged = true;
+                                            }
+                                            else if (!httpResp.IsSuccessStatusCode)
+                                            {
+                                                var code = (int)httpResp.StatusCode;
+                                                Logger.Warn(string.Format("HLTB GetGamePageData id={0} - HTTP {1}", id, code));
+                                                Common.LogDebug(string.Format("HLTB GetGamePageData id={0} - HTTP {1} fetching page", id, code));
+                                                response = string.Empty;
+                                            }
+                                            else
+                                            {
+                                                response = body;
+                                            }
+                                        }
+                                    }
+
+                                    if (challenged)
+                                    {
+                                        (string body, int status) = await browserTransport.SendAsync("GET", gameUrl, null, null, cancellationToken).ConfigureAwait(false);
+                                        if (status >= 200 && status < 300)
+                                        {
+                                            response = body;
                                         }
                                         else
                                         {
-                                            response = await httpResp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                                            Logger.Warn(string.Format("HLTB GetGamePageData id={0} - WebView status {1}", id, status));
+                                            response = string.Empty;
                                         }
                                     }
                                 }
@@ -1491,6 +1517,29 @@ namespace HowLongToBeat.Services
         /// <summary>
         /// Scrapes HLTB scripts for the search API path. Must run under <see cref="SearchUrlDiscoverySync"/>.
         /// </summary>
+        /// <summary>
+        /// GET through HttpClient, falling back to the WebView transport when HLTB serves an anti-bot challenge.
+        /// Returns (body, status); status 0 when nothing usable was received.
+        /// </summary>
+        private async Task<(string body, int status)> GetTextWithChallengeFallbackAsync(string url, string context, CancellationToken cancellationToken)
+        {
+            if (!browserTransport.PreferBrowser)
+            {
+                using (var httpResp = await httpClient.GetAsync(url, cancellationToken).ConfigureAwait(false))
+                {
+                    string body = await httpResp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                    if (!HltbBrowserTransport.IsChallengePage(body))
+                    {
+                        return (body, (int)httpResp.StatusCode);
+                    }
+                }
+
+                browserTransport.MarkChallengeSeen(context);
+            }
+
+            return await browserTransport.SendAsync("GET", url, null, null, cancellationToken).ConfigureAwait(false);
+        }
+
         private async Task<string> DiscoverSearchUrlAsync()
         {
             try
@@ -1503,15 +1552,13 @@ namespace HowLongToBeat.Services
                     try
                     {
                         await WaitForHttpRateLimitAsync("GET homepage", url, cts.Token).ConfigureAwait(false);
-                        using (var httpResp = await httpClient.GetAsync(url, cts.Token).ConfigureAwait(false))
+                        (string pageBody, int pageStatus) = await GetTextWithChallengeFallbackAsync(url, "homepage", cts.Token).ConfigureAwait(false);
+                        if (pageStatus < 200 || pageStatus >= 300)
                         {
-                            if (!httpResp.IsSuccessStatusCode)
-                            {
-                                return UsePersistedSearchEndpointFallback($"homepage HTTP {(int)httpResp.StatusCode}");
-                            }
-
-                            response = await httpResp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                            return UsePersistedSearchEndpointFallback($"homepage HTTP {pageStatus}");
                         }
+
+                        response = pageBody;
                     }
                     catch (TaskCanceledException)
                     {
@@ -1549,16 +1596,14 @@ namespace HowLongToBeat.Services
                         try
                         {
                             await WaitForHttpRateLimitAsync("GET script", scriptUrl, ctsScript.Token).ConfigureAwait(false);
-                            using (var scriptResp = await httpClient.GetAsync(scriptUrl, ctsScript.Token).ConfigureAwait(false))
+                            (string scriptBody, int scriptStatus) = await GetTextWithChallengeFallbackAsync(scriptUrl, "script", ctsScript.Token).ConfigureAwait(false);
+                            if (scriptStatus < 200 || scriptStatus >= 300)
                             {
-                                if (!scriptResp.IsSuccessStatusCode)
-                                {
-                                    try { Logger.Warn($"HTTP {(int)scriptResp.StatusCode} downloading {scriptUrl}"); } catch { }
-                                    continue;
-                                }
-
-                                scriptContent = await scriptResp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                                try { Logger.Warn($"HTTP {scriptStatus} downloading {scriptUrl}"); } catch { }
+                                continue;
                             }
+
+                            scriptContent = scriptBody;
                         }
                         catch (TaskCanceledException)
                         {
@@ -1676,6 +1721,24 @@ namespace HowLongToBeat.Services
         }
 
         /// <summary>
+        /// Auth init through the embedded browser (anti-bot challenge fallback).
+        /// Returns the JSON body, or null when the browser could not get a JSON answer.
+        /// </summary>
+        private async Task<string> GetAuthInitViaBrowserAsync(string url, string apiEndpoint)
+        {
+            await WaitForHttpRateLimitAsync("GET auth init (webview)", url, CancellationToken.None).ConfigureAwait(false);
+            (string body, int status) = await browserTransport.SendAsync("GET", url).ConfigureAwait(false);
+            if (status < 200 || status >= 300 || HltbBrowserTransport.LooksLikeNonJson(body))
+            {
+                try { Logger.Warn($"HLTB search: auth init via WebView failed status={status} endpoint='{apiEndpoint}'"); } catch { }
+                return null;
+            }
+
+            try { Logger.Info($"HLTB search: auth init ok via WebView endpoint='{apiEndpoint}'"); } catch { }
+            return body;
+        }
+
+        /// <summary>
         /// Retrieves the authentication token.
         /// </summary>
         /// <returns>The auth token.</returns>
@@ -1726,35 +1789,55 @@ namespace HowLongToBeat.Services
                 };
                 string url = $"{UrlBase}{apiEndpoint}/init?t={DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}";
                 string response = null;
-                try
+                if (browserTransport.PreferBrowser)
                 {
-                    using (var cts = new CancellationTokenSource(ScriptDownloadTimeoutMs))
-                    using (var request = new HttpRequestMessage(HttpMethod.Get, url))
+                    response = await GetAuthInitViaBrowserAsync(url, apiEndpoint).ConfigureAwait(false);
+                    if (response == null)
                     {
-                        try { request.Headers.Add("Referer", UrlBase); } catch { }
-
-                        await WaitForHttpRateLimitAsync("GET auth init", url, cts.Token).ConfigureAwait(false);
-                        using (var resp = await httpClient.SendAsync(request, cts.Token).ConfigureAwait(false))
-                        {
-                            if (!resp.IsSuccessStatusCode)
-                            {
-                                try { Logger.Warn($"HLTB search: auth init HTTP {(int)resp.StatusCode} for endpoint='{apiEndpoint}' url={url}"); } catch { }
-                                return null;
-                            }
-
-                            response = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
-                        }
+                        return null;
                     }
                 }
-                catch (TaskCanceledException)
+                else
                 {
-                    try { Logger.Warn($"HLTB search: auth init timeout ({ScriptDownloadTimeoutMs}ms) for endpoint='{apiEndpoint}' url={url}"); } catch { }
-                    return null;
+                    try
+                    {
+                        using (var cts = new CancellationTokenSource(ScriptDownloadTimeoutMs))
+                        using (var request = new HttpRequestMessage(HttpMethod.Get, url))
+                        {
+                            try { request.Headers.Add("Referer", UrlBase); } catch { }
+
+                            await WaitForHttpRateLimitAsync("GET auth init", url, cts.Token).ConfigureAwait(false);
+                            using (var resp = await httpClient.SendAsync(request, cts.Token).ConfigureAwait(false))
+                            {
+                                response = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                                if (!resp.IsSuccessStatusCode && !HltbBrowserTransport.IsChallengePage(response))
+                                {
+                                    try { Logger.Warn($"HLTB search: auth init HTTP {(int)resp.StatusCode} for endpoint='{apiEndpoint}' url={url}"); } catch { }
+                                    return null;
+                                }
+                            }
+                        }
+                    }
+                    catch (TaskCanceledException)
+                    {
+                        try { Logger.Warn($"HLTB search: auth init timeout ({ScriptDownloadTimeoutMs}ms) for endpoint='{apiEndpoint}' url={url}"); } catch { }
+                        return null;
+                    }
+                    catch (Exception ex)
+                    {
+                        Common.LogError(ex, false, true, PluginDatabase.PluginName);
+                        return null;
+                    }
                 }
-                catch (Exception ex)
+
+                if (HltbBrowserTransport.IsChallengePage(response) || HltbBrowserTransport.LooksLikeNonJson(response))
                 {
-                    Common.LogError(ex, false, true, PluginDatabase.PluginName);
-                    return null;
+                    browserTransport.MarkChallengeSeen("auth init");
+                    response = await GetAuthInitViaBrowserAsync(url, apiEndpoint).ConfigureAwait(false);
+                    if (response == null)
+                    {
+                        return null;
+                    }
                 }
 
                 var data = Serialization.FromJson<Dictionary<string, string>>(response);
@@ -3849,6 +3932,35 @@ namespace HowLongToBeat.Services
             IEnumerable<KeyValuePair<string, string>> requestHeaders = null,
             CancellationToken cancellationToken = default)
         {
+            if (!browserTransport.PreferBrowser)
+            {
+                var result = await PostJsonHttp(url, payload, cookies, requestHeaders, cancellationToken).ConfigureAwait(false);
+
+                // Only an explicit challenge page proves the POST never reached HLTB, so retrying
+                // through the WebView cannot create a duplicate submission.
+                if (!HltbBrowserTransport.IsChallengePage(result.body))
+                {
+                    return result;
+                }
+
+                browserTransport.MarkChallengeSeen("POST " + url);
+            }
+
+            // The WebView shares Playnite's CEF cookie store, where the HLTB login session lives.
+            (string body, int status) = await browserTransport.SendAsync("POST", url, payload ?? string.Empty, requestHeaders, cancellationToken).ConfigureAwait(false);
+            return (body, status);
+        }
+
+        /// <summary>
+        /// HttpClient implementation of <see cref="PostJson"/>.
+        /// </summary>
+        private async Task<(string body, int statusCode)> PostJsonHttp(
+            string url,
+            string payload,
+            List<HttpCookie> cookies,
+            IEnumerable<KeyValuePair<string, string>> requestHeaders,
+            CancellationToken cancellationToken)
+        {
             try
             {
                 HttpClientHandler handler = null;
@@ -3944,6 +4056,34 @@ namespace HowLongToBeat.Services
         /// </summary>
         private async Task<(string body, int status, string retry)> PostJsonWithSharedClientWithStatus(string url, string payload, List<HttpHeader> headers = null, CancellationToken cancellationToken = default)
         {
+            var result = await PostJsonWithSharedClientWithStatusHttp(url, payload, headers, cancellationToken).ConfigureAwait(false);
+            if (result.status == -1 || HltbBrowserTransport.IsChallengePage(result.body)
+                || (result.status >= 200 && result.status < 300 && HltbBrowserTransport.LooksLikeNonJson(result.body)))
+            {
+                if (result.status != -1)
+                {
+                    browserTransport.MarkChallengeSeen("search POST");
+                }
+
+                var browserHeaders = headers?.Select(h => new KeyValuePair<string, string>(h.Key, h.Value)).ToList();
+                (string body, int status) = await browserTransport.SendAsync("POST", url, payload ?? string.Empty, browserHeaders, cancellationToken).ConfigureAwait(false);
+                return (body, status, (string)null);
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// HttpClient implementation of <see cref="PostJsonWithSharedClientWithStatus"/>.
+        /// Returns status -1 without sending anything when the WebView transport is preferred.
+        /// </summary>
+        private async Task<(string body, int status, string retry)> PostJsonWithSharedClientWithStatusHttp(string url, string payload, List<HttpHeader> headers, CancellationToken cancellationToken)
+        {
+            if (browserTransport.PreferBrowser)
+            {
+                return (string.Empty, -1, (string)null);
+            }
+
             try
             {
                 using (var request = new HttpRequestMessage(HttpMethod.Post, url))
